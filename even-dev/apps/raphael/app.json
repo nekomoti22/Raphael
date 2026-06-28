@@ -1,0 +1,23 @@
+{
+  "package_id": "com.bnm.evendev.raphael",
+  "edition": "202601",
+  "name": "Raphael",
+  "version": "0.1.0",
+  "min_app_version": "0.1.0",
+  "min_sdk_version": "0.1.0",
+  "supported_languages": ["en", "ja"],
+  "tagline": "Raphael Live Voice Chat with Gemini API",
+  "description": "AI Real-time voice client with Gemini API on Even G2",
+  "author": "kudo",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "g2-microphone",
+      "desc": "Capture audio from the smart glasses mic for Gemini API voice chat"
+    },
+    {
+      "name": "network",
+      "desc": "Access internet to communicate with Gemini API WebSocket"
+    }
+  ]
+}

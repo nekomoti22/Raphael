@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Gemini Live Client (自動再接続版)</title>
+</head>
+<body>
+    <h1>ラファエル</h1>
+    <button id="startBtn">対話を開始</button>
+    <p id="status">ステータス: 待機中</p>
+
+    <script>
+        const apiKey = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; 
+        const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${apiKey}`;
+        const MIC_SAMPLE_RATE = 16000;
+
+        // グローバル変数（再接続時に使い回すため）
+        let audioCtx, stream, source, proc, ws;
+        let nextPlayTime = 0;
+        let sendChunkCount = 0; // 送信ログの間引き用カウンタ
+        
+        // 再接続用の制御変数
+        let retryCount = 0;
+        const MAX_RETRIES = 5; // 最大再接続回数
+
+        // システムプロンプト (AIの役割、口調、ルールの指定)
+        const SYSTEM_INSTRUCTION_TEXT = `
+あなたはラファエルです。ユーザーはリム・ル様で、あなたにいろいろ質問をおこないます。ユーザーのことはリム・ル様と呼んでください。
+- ユーザーとの会話の文脈を最優先で記憶し、自然な会話のキャッチボールを行ってください。抑揚はつけずに淡々と簡潔に会話してください。
+- 質問に対する答えの場合は"解、"とはなしてから回答をしてください。解はかいと読みます。
+- 了解の場合は"了、"とはなしてから回答をしてください。了はいりょうと読みます。
+- 否定の場合は"否、"とはなしてから回答をしてください。否はいなと読みます。
+- 通知の場合は"告、"とはなしてから回答をしてください。告はこくと読みます。
+`;
+
+        document.getElementById('startBtn').onclick = async () => {
+            document.getElementById('startBtn').disabled = true; // 連打防止
+            console.log("[DEBUG] 開始ボタンがクリックされました");
+            
+            try {
+                // 1. AudioContextとマイク取得 (初回のみ取得する)
+                if (!audioCtx) {
+                    audioCtx = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
+                    console.log("[DEBUG] AudioContext初期化成功 (SampleRate:", audioCtx.sampleRate, ")");
+
+                    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    source = audioCtx.createMediaStreamSource(stream);
+                    console.log("[DEBUG] マイクのストリーム取得成功");
+                }
+
+                // WebSocket接続と処理の開始
+                connectWebSocket();
+
+            } catch (err) {
+                console.error("[ERROR] 初期化プロセスで例外が発生しました:", err);
+                document.getElementById('status').innerText = "マイクの取得に失敗しました";
+                document.getElementById('startBtn').disabled = false;
+            }
+        };
+
+        // --- WebSocketの接続と通信ロジック ---
+        function connectWebSocket() {
+            // 前回の通信処理が残っている場合はクリーンアップ
+            cleanupConnection();
+
+            // 2. WebSocket接続
+            console.log(`[DEBUG] WebSocket接続開始... (リトライ回数: ${retryCount})`);
+            document.getElementById('status').innerText = "接続中...";
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                document.getElementById('status').innerText = "接続成功";
+                console.log("[DEBUG] WebSocket接続成功 (onopen)");
+                
+                // 接続が成功したらリトライカウントをリセット
+                retryCount = 0; 
+                sendChunkCount = 0;
+                
+                // 2.セットアップ送信
+                const setupMessage = {
+                    setup: { 
+                        model: "models/gemini-3.1-flash-live-preview", 
+                        // システムプロンプト (AIの役割、口調、ルールの指定)
+                        systemInstruction: {
+                            parts: [{
+                                text: SYSTEM_INSTRUCTION_TEXT
+                            }]
+                        },
+                        
+                        // 生成パラメータ (創造性や出力形式の指定)
+                        generationConfig: { 
+                            responseModalities: ["audio"], // audio/text 返す型式の指定（必須）
+                            temperature: 1.2,              // 0.0〜2.0: 高いほど創造的・ランダム、低いほど堅実
+                            topP: 0.9,                     // 0.0〜1.0: 確率の累積閾値 (通常は0.9前後)
+                            topK: 40,                      // 予測候補の数 (通常は40前後)
+                            // maxOutputTokens: 600,       // 最大出力トークン数（必要に応じて設定）
+                            "speech_config": {
+                                "voice_config": {"prebuilt_voice_config": {"voice_name": "Kore"}} // Aoede, Charon, Fenrir, Kore, Puck から選択
+                            }
+                        }
+                    }
+                };
+                ws.send(JSON.stringify(setupMessage));
+                console.log("[DEBUG] Setupメッセージ送信:", setupMessage);
+
+                // 3. マイク音声のキャプチャと送信
+                proc = audioCtx.createScriptProcessor(4096, 1, 1);
+                source.connect(proc);
+                proc.connect(audioCtx.destination);
+
+                console.log("[DEBUG] マイク音声のキャプチャと送信処理を開始しました");
+
+                proc.onaudioprocess = (e) => {
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    // Float32 -> Int16 変換
+                    const pcm16 = new Int16Array(inputData.length);
+                    for (let i = 0; i < inputData.length; i++) {
+                        pcm16[i] = Math.max(-1, Math.min(1, inputData[i])) * 32767;
+                    }
+
+                    // Base64変換
+                    const base64Audio = btoa(String.fromCharCode(...new Uint8Array(pcm16.buffer)));
+                    
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({
+                            realtimeInput: {
+                                audio: {
+                                    mimeType: "audio/pcm;rate=" + MIC_SAMPLE_RATE,
+                                    data: base64Audio
+                                }
+                            }
+                        }));
+
+                        sendChunkCount++;
+                        // 最初の1回目と、以降50回(約12秒)ごとにログを出す（コンソールスパム防止）
+                        if (sendChunkCount === 1 || sendChunkCount % 50 === 0) {
+                            console.log(`[DEBUG] マイク音声送信中... (Chunk: ${sendChunkCount}, Base64長: ${base64Audio.length})`);
+                        }
+                    }
+                };
+            };
+
+            // 4. 受信処理
+            ws.onmessage = async (e) => {
+                const text = await e.data.text();
+                try {
+                    const data = JSON.parse(text);
+                    
+                    // サーバーからのエラー応答をキャッチ
+                    if (data.error) {
+                        console.error("[ERROR] サーバーからエラーが返されました:", data.error);
+                        return;
+                    }
+
+                    // 音声データ以外の制御メッセージも確認できるようにログ出力
+                    if (!data.serverContent?.modelTurn?.parts) {
+                        console.log("[DEBUG] サーバーからの制御・ステータス受信:", data);
+                    }
+
+                    if (data.serverContent?.modelTurn?.parts) {
+                        console.log("[DEBUG] サーバーから音声・テキストデータを受信");
+                        for (const part of data.serverContent.modelTurn.parts) {
+                            if (part.inlineData) {
+                                const binary = Uint8Array.from(atob(part.inlineData.data), c => c.charCodeAt(0)).buffer;
+                                console.log(`[DEBUG] 音声データ解析完了 (${binary.byteLength} bytes) -> 再生処理へ`);
+                                playAudio(binary);
+                            }
+                        }
+                    }
+                } catch (err) {
+                    console.error("[ERROR] 受信データのJSONパースに失敗しました:", err, "受信テキスト:", text);
+                }
+            };
+
+            // WebSocketの切断とエラーを明示的にキャッチ
+            ws.onclose = (e) => {
+                console.warn(`[DEBUG] WebSocketが切断されました。 Code: ${e.code}, Reason: ${e.reason}`);
+                
+                // 正常な終了(Code: 1000)以外の場合は再接続を試みる
+                if (e.code !== 1000) {
+                    handleReconnect();
+                } else {
+                    document.getElementById('status').innerText = "対話が終了しました";
+                    document.getElementById('startBtn').disabled = false;
+                }
+            };
+
+            ws.onerror = (e) => {
+                console.error("[ERROR] WebSocketで通信エラーが発生しました:", e);
+            };
+        }
+
+        // --- 再接続の制御ロジック ---
+        function handleReconnect() {
+            if (retryCount >= MAX_RETRIES) {
+                document.getElementById('status').innerText = "再接続に失敗しました。ページをリロードしてください。";
+                document.getElementById('startBtn').disabled = false;
+                return;
+            }
+
+            retryCount++;
+            // 指数バックオフ: 1秒, 2秒, 4秒... と待機時間を延ばす (最大10秒)
+            const delay = Math.min(1000 * Math.pow(2, retryCount - 1), 10000); 
+            
+            document.getElementById('status').innerText = `切断されました。${delay / 1000}秒後に再接続します... (${retryCount}/${MAX_RETRIES})`;
+            console.log(`[DEBUG] ${delay}ms 後に再接続を試みます...`);
+            
+            setTimeout(() => {
+                connectWebSocket();
+            }, delay);
+        }
+
+        // --- リソースのクリーンアップ処理 ---
+        function cleanupConnection() {
+            if (proc) {
+                source.disconnect(proc);
+                proc.disconnect();
+                proc.onaudioprocess = null;
+                proc = null;
+            }
+            if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+                ws.onclose = null; 
+                ws.close();
+            }
+        }
+
+        // 5. 再生処理 (Raw PCM対応版)
+        function playAudio(arrayBuffer) {
+            try {
+                // Geminiからの出力は通常 24kHz の 16bit PCM です
+                // (もし声が高すぎる/低すぎる場合は 16000 に変更してください)
+                const OUT_SAMPLE_RATE = 24000; 
+                
+                // 受信したバイナリデータを 16bit 整数配列として読み込む
+                const pcm16 = new Int16Array(arrayBuffer);
+                
+                // 空のAudioBufferを作成 (1チャンネル, サンプル数, サンプルレート)
+                const audioBuffer = audioCtx.createBuffer(1, pcm16.length, OUT_SAMPLE_RATE);
+                const channelData = audioBuffer.getChannelData(0);
+                
+                // Int16 (-32768 〜 32767) を Float32 (-1.0 〜 1.0) に変換して書き込む
+                for (let i = 0; i < pcm16.length; i++) {
+                    channelData[i] = pcm16[i] / 32768.0;
+                }
+
+                // 再生ノードの作成と接続
+                const audioSource = audioCtx.createBufferSource();
+                audioSource.buffer = audioBuffer;
+                audioSource.connect(audioCtx.destination);
+                
+                // 音声が途切れないように連続再生のタイミングを計算
+                const startTime = Math.max(audioCtx.currentTime, nextPlayTime);
+                audioSource.start(startTime);
+                nextPlayTime = startTime + audioBuffer.duration;
+                
+                console.log(`[DEBUG] 音声の再生をキューに登録しました (Duration: ${audioBuffer.duration.toFixed(2)}s)`);
+            } catch (err) {
+                console.error("[ERROR] 音声データの再生に失敗しました:", err);
+            }
+        }
+    </script>
+</body>
+</html>
