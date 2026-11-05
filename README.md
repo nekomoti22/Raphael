@@ -51,9 +51,6 @@ Gemini Live API を使った、リアルタイム音声対話AIアシスタン�
 
 [Google AI Studio](https://aistudio.google.com/apikey) で Gemini API キーを取得してください。
 
-> [!WARNING]
-> API キーは `index.html` に直接書く方式になっています。キーを書き込んだままコミット・公開しないでください。
-
 ### ブラウザ版
 
 1. `index.html` の `apiKey` に API キーを設定します
